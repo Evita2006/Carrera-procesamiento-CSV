@@ -1,0 +1,102 @@
+import pandas as pd
+import multiprocessing as mp
+import numpy as np
+from collections import Counter
+
+# Función para descifrar nombres (César)
+def descifrar_cesar(texto, desplazamiento=3):
+    if not isinstance(texto, str): return texto
+    res = []
+    for c in texto:
+        if c.isupper():
+            res.append(chr(((ord(c) - 65 - desplazamiento) % 26) + 65))
+        elif c.islower():
+            res.append(chr(((ord(c) - 97 - desplazamiento) % 26) + 97))
+        else:
+            res.append(c)
+    return "".join(res)
+
+def procesar_chunk(chunk, nombres_grupo):
+    """Procesa una parte del CSV y devuelve los resultados parciales."""
+    # 1. Limpieza rápida
+    chunk['salario'] = pd.to_numeric(chunk['salario'], errors='coerce')
+    
+    # 2. Descifrar nombres para búsquedas específicas
+    # Nota: Solo desciframos si es estrictamente necesario para ahorrar tiempo
+    chunk['nombre_claro'] = chunk['nombre'].apply(descifrar_cesar)
+    
+    # 3. Cálculos parciales
+    resultados = {
+        'suma_salario': chunk['salario'].sum(),
+        'count_salario': chunk['salario'].count(),
+        'suma_edad': chunk['edad'].sum(),
+        'count_edad': chunk['edad'].count(),
+        'parados': chunk['salario'].isna().sum(),
+        'conteo_fausto': (chunk['nombre_claro'].str.split().str[0] == "Fausto").sum(),
+        'conteo_tocayos': (chunk['nombre_claro'].str.split().str[0].isin(nombres_grupo)).sum(),
+        # Agrupaciones parciales
+        'partidos_data': chunk.groupby('partido')['id'].count(),
+        'ciudades_salario': chunk.groupby('ciudad')['salario'].sum(),
+        'ciudades_count': chunk.groupby('ciudad')['salario'].count(),
+        # Para el rango de edad de 5 años con mayor salario
+        'edades_salario': chunk.groupby(pd.cut(chunk['edad'], bins=range(0, 101, 5)))['salario'].sum()
+    }
+    return resultados
+
+def procesar_csv_multiproceso(archivo, nombres_grupo):
+    chunk_size = 100000 
+    pool = mp.Pool(mp.cpu_count())
+    
+    # Lectura por trozos para no saturar la RAM
+    chunks = pd.read_csv(archivo, chunksize=chunk_size, low_memory=False)
+    
+    # Mapear la función a los trozos
+    lista_resultados = pool.starmap(procesar_chunk, [(c, nombres_grupo) for c in chunks])
+    pool.close()
+    pool.join()
+    
+    # --- AGREGACIÓN FINAL ---
+    total_salario = sum(r['suma_salario'] for r in lista_resultados)
+    total_personas_salario = sum(r['count_salario'] for r in lista_resultados)
+    total_parados = sum(r['parados'] for r in lista_resultados)
+    total_faustos = sum(r['conteo_fausto'] for r in lista_resultados)
+    total_tocayos = sum(r['conteo_tocayos'] for r in lista_resultados)
+    
+    # Combinar Series de pandas
+    total_partidos = pd.concat([r['partidos_data'] for r in lista_resultados]).groupby(level=0).sum()
+    total_ciudades_pelas = pd.concat([r['ciudades_salario'] for r in lista_resultados]).groupby(level=0).sum()
+    total_ciudades_count = pd.concat([r['ciudades_count'] for r in lista_resultados]).groupby(level=0).sum()
+    total_rangos_edad = pd.concat([r['edades_salario'] for r in lista_resultados]).groupby(level=0).sum()
+
+    # --- MOSTRAR RESULTADOS REQUERIDOS ---
+    print(f"1. Salario medio: {total_salario / total_personas_salario:.2f}")
+    print(f"2. Edad media: {sum(r['suma_edad'] for r in lista_resultados) / sum(r['count_edad'] for r in lista_resultados):.2f}")
+    print(f"3. Rango de edad (5 años) con mayor salario: {total_rangos_edad.idxmax()}")
+    print(f"4. Ganador elecciones (partido más votado): {total_partidos.idxmax()}")
+    print(f"5. Cuántos se llaman 'Fausto': {total_faustos}")
+    print(f"6. Tocayos del grupo: {total_tocayos}")
+    
+    ranking_ciudades = (total_ciudades_pelas / total_ciudades_count).sort_values(ascending=False)
+    print(f"7. Top 3 ciudades ricas:\n{ranking_ciudades.head(3)}")
+    print(f"8. Top 3 ciudades pobres:\n{ranking_ciudades.tail(3)}")
+    print(f"9. Número de parados: {total_parados}")
+
+    # 10. Combinación de partidos que ganaría las elecciones (coalición con mayoría)
+    total_votes = total_partidos.sum()
+    sorted_partidos = total_partidos.sort_values(ascending=False)
+    cumsum = sorted_partidos.cumsum()
+    first_idx = (cumsum > total_votes / 2).idxmax()
+    winning_coalition = sorted_partidos.loc[:first_idx]
+    print(f"10. Combinación de partidos que ganaría las elecciones: {', '.join(winning_coalition.index.tolist())}")
+
+if __name__ == "__main__":
+    # Introduce los nombres del grupo
+    nombres_input = input("Introduce los nombres del grupo separados por comas: ")
+    nombres_mi_grupo = [n.strip() for n in nombres_input.split(',')]
+    
+    # Calcular tocayos en el grupo
+    counter = Counter(nombres_mi_grupo)
+    tocayos_grupo = sum(count for name, count in counter.items() if count > 1)
+    print(f"Número de tocayos en el grupo: {tocayos_grupo}")
+    
+    procesar_csv_multiproceso('datos.csv', nombres_mi_grupo)
